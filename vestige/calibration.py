@@ -10,7 +10,7 @@ Design notes:
   pinned to historical timestamps. We never use "latest" — re-running the
   calibration two years from now should hit the same bytes, so the avg is
   stable across time and machines.
-- Cache file lives in ``$XDG_CACHE_HOME/kronikier/calibration.json``
+- Cache file lives in ``$XDG_CACHE_HOME/vestige/calibration.json``
   (or ``~/.cache/...`` on macOS / Linux without XDG). Cache is regeneratable
   — that's the XDG distinction between cache vs config.
 - Real-run timings from production scans are deliberately *not* folded back
@@ -33,8 +33,8 @@ from pathlib import Path
 
 import requests
 
-from kronikier.cdx import DEFAULT_USER_AGENT, Snapshot
-from kronikier.fetcher import _fetch_one
+from vestige.cdx import DEFAULT_USER_AGENT, Snapshot
+from vestige.fetcher import _fetch_one
 
 log = logging.getLogger(__name__)
 
@@ -49,6 +49,13 @@ TTL_SECONDS = 14 * 24 * 3600
 #: Fallback when calibration fails (too few successful samples). Conservative
 #: — modern IA serves snapshots in 0.3-0.5 s; 0.6 leaves timeout headroom.
 DEFAULT_AVG_LATENCY_S = 0.6
+
+#: Hard floor on the measured average latency. On a very fast machine (or a
+#: mocked fetch) all samples can round to ~0 s, which would make the planner's
+#: ``capacity = timeout * concurrency / avg_latency`` divide by zero and crash a
+#: scan mid-collection. Flooring to a small positive value keeps the arithmetic
+#: safe without meaningfully changing a real budget.
+MIN_LATENCY_S = 0.05
 
 #: We need at least this many successful fetches out of the fixture set for
 #: the result to be statistically meaningful.
@@ -97,7 +104,7 @@ def cache_path() -> Path:
     Honors ``XDG_CACHE_HOME`` if set; otherwise falls back to ``~/.cache/``.
     """
     base = os.environ.get("XDG_CACHE_HOME") or str(Path.home() / ".cache")
-    return Path(base) / "kronikier" / "calibration.json"
+    return Path(base) / "vestige" / "calibration.json"
 
 
 def _now_iso() -> str:
@@ -223,10 +230,15 @@ def run_calibration(
         return _fallback(f"only {len(durations)}/{len(fixture)} fixture fetches succeeded")
 
     durations.sort()
-    avg = statistics.fmean(durations)
-    p50 = statistics.median(durations)
-    p95_idx = max(0, int(0.95 * len(durations)) - 1)
-    p95 = durations[p95_idx]
+    # Floor each statistic so a near-instant measurement (fast host / mocked
+    # fetch) can never yield 0 and divide-by-zero downstream in the planner.
+    avg = max(statistics.fmean(durations), MIN_LATENCY_S)
+    p50 = max(statistics.median(durations), MIN_LATENCY_S)
+    # Nearest-rank p95: index = ceil(0.95 * n) - 1 (0-based). The old
+    # int(0.95*n)-1 truncated instead of rounding up and undershot by one for
+    # every n that isn't a multiple of 20 (e.g. n=8 reported the 7th-of-8).
+    p95_idx = min(len(durations) - 1, max(0, (95 * len(durations) + 99) // 100 - 1))
+    p95 = max(durations[p95_idx], MIN_LATENCY_S)
 
     return Calibration(
         version=CALIBRATION_VERSION,

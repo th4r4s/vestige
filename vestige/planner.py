@@ -6,7 +6,7 @@ Replaces the old mode-name routing (``--auto/--default/--deep/--exhaustive``).
 
 The planner only computes numbers — no HTTP I/O of its own beyond the single
 ``show_num_pages`` meta-call. All side effects (status prints) flow through
-the :class:`~kronikier.progress_ui.ProgressUI` passed in.
+the :class:`~vestige.progress_ui.ProgressUI` passed in.
 """
 
 from __future__ import annotations
@@ -17,9 +17,10 @@ from dataclasses import dataclass
 
 import requests
 
-from kronikier.cdx import count_captures, show_num_pages
-from kronikier.classifier import CDX_URLKEY_FILTER
-from kronikier.progress_ui import ProgressUI
+from vestige.cdx import count_captures, show_num_pages
+from vestige.classifier import CDX_URLKEY_FILTER
+from vestige.progress_ui import ProgressUI
+from vestige.translations import t
 
 #: Empirical CDX convention — each "index page" returned by ``showNumPages``
 #: corresponds to roughly this many records. Used as a *worst-case ceiling*
@@ -84,8 +85,13 @@ def _effective_concurrency(workers: int, rate_limit_per_sec: float) -> int:
     inflated without this clamp.
     """
     if rate_limit_per_sec is None or rate_limit_per_sec <= 0:
-        return max(1, workers)
-    return min(max(1, workers), max(1, int(rate_limit_per_sec)))
+        return float(max(1, workers))
+    # Keep the rate as a float: a sub-1 rate (e.g. ``--rate 0.2`` to be gentle on
+    # IA) IS the throughput ceiling and must lower capacity — the old
+    # ``int(rate)`` truncated it to 0 and then clamped up to 1, silently dropping
+    # the rate cap and inflating capacity ~5-8×. ``raw_capacity`` already floors
+    # the final count at 1, so we don't need to clamp here.
+    return min(float(max(1, workers)), rate_limit_per_sec)
 
 
 def make_plan(
@@ -99,6 +105,7 @@ def make_plan(
     avg_latency_s: float,
     session: requests.Session,
     ui: ProgressUI | None = None,
+    lang: str = "en",
 ) -> ScanPlan:
     """Compute a :class:`ScanPlan` for ``domain``.
 
@@ -139,10 +146,7 @@ def make_plan(
         estimated_total = None
     elif pages <= PRECISE_COUNT_MAX_PAGES:
         if ui is not None:
-            ui.status(
-                f"[*] Small site detected ({pages} CDX page"
-                f"{'s' if pages != 1 else ''}) — counting exact captures…"
-            )
+            ui.status(t(lang, "arc_small_site", pages=pages))
         exact = count_captures(domain, session=session)
         if exact is None:
             estimated_total = pages * SNAPS_PER_PAGE
@@ -173,10 +177,7 @@ def make_plan(
         return f"{n:,}" if total_is_precise else f"~{n:,}"
 
     if force_all:
-        rationale = (
-            f"--all forced: broad CDX scan (all HTML pages, no URL filter) "
-            f"up to {capacity:,} snapshots"
-        )
+        rationale = t(lang, "arc_r_all", cap=f"{capacity:,}")
         plan = ScanPlan(
             deadline_monotonic=deadline,
             timeout_seconds=float(timeout_seconds),
@@ -196,15 +197,15 @@ def make_plan(
     elif estimated_total is not None and estimated_total <= capacity:
         # The whole site fits in timeout — no need to filter.
         if no_captures:
-            rationale = "Internet Archive has no captures for this domain"
+            rationale = t(lang, "arc_r_nocaptures")
         else:
             # Naming note: we drop the contact-URL filter, but CDX still
             # restricts to ``mimetype:text/html`` and ``statuscode:200``.
             # Saying "every URL" misled users into thinking we'd fetch
             # robots.txt / favicons / redirects — we don't.
-            rationale = (
-                f"site fits timeout ({_fmt_total(estimated_total)} ≤ "
-                f"{capacity:,}) — broad CDX scan (all HTML pages, no URL filter)"
+            rationale = t(
+                lang, "arc_r_fits",
+                total=_fmt_total(estimated_total), cap=f"{capacity:,}",
             )
         plan = ScanPlan(
             deadline_monotonic=deadline,
@@ -227,14 +228,12 @@ def make_plan(
         # by 20× for the ranker.
         cdx_limit = max(capacity * _CDX_LIMIT_OVERSAMPLE, _CDX_LIMIT_FLOOR)
         if estimated_total:
-            rationale = (
-                f"contact-URL filter on; will fetch top {capacity:,} "
-                f"of {_fmt_total(estimated_total)} snapshots"
+            rationale = t(
+                lang, "arc_r_filter_total",
+                cap=f"{capacity:,}", total=_fmt_total(estimated_total),
             )
         else:
-            rationale = (
-                f"contact-URL filter on; will fetch top {capacity:,} snapshots"
-            )
+            rationale = t(lang, "arc_r_filter", cap=f"{capacity:,}")
         plan = ScanPlan(
             deadline_monotonic=deadline,
             timeout_seconds=float(timeout_seconds),
@@ -257,17 +256,19 @@ def make_plan(
     # planner's capacity numbers would be misleading (0 snapshots ≤ 295 etc).
     if ui is not None and not plan.no_captures:
         timeout_part = (
-            f"timeout {timeout_seconds:.0f}s" if timeout_seconds > 0 else "no timeout"
+            t(lang, "arc_timeout", t=f"{timeout_seconds:.0f}")
+            if timeout_seconds > 0
+            else t(lang, "arc_no_timeout")
         )
         ui.status(
-            f"[*] Plan: {plan.rationale} | {timeout_part}, "
-            f"avg latency {avg_latency_s:.2f}s/snapshot"
+            t(lang, "arc_plan", rationale=plan.rationale,
+              timeout=timeout_part, avg=f"{avg_latency_s:.2f}")
         )
 
     return plan
 
 
-def broaden_plan(plan: ScanPlan, *, new_deadline: float | None = None) -> ScanPlan:
+def broaden_plan(plan: ScanPlan, *, new_deadline: float | None = None, lang: str = "en") -> ScanPlan:
     """Return a copy of ``plan`` with the URL filter disabled.
 
     Used by zero-result escalation: if the first scan found nothing with the
@@ -291,11 +292,11 @@ def broaden_plan(plan: ScanPlan, *, new_deadline: float | None = None) -> ScanPl
         cdx_urlkey_filter=None,
         cdx_limit=broadened_limit,
         user_forced_all=plan.user_forced_all,
-        rationale="broadened: URL filter dropped after zero-result first pass",
+        rationale=t(lang, "arc_r_broadened"),
     )
 
 
-def extend_plan(plan: ScanPlan, *, extra_seconds: float) -> ScanPlan:
+def extend_plan(plan: ScanPlan, *, extra_seconds: float, lang: str = "en") -> ScanPlan:
     """Return a copy of ``plan`` with the deadline pushed out by ``extra_seconds``.
 
     Used by zero-result escalation when the filter is already off — we double
@@ -321,5 +322,5 @@ def extend_plan(plan: ScanPlan, *, extra_seconds: float) -> ScanPlan:
         cdx_urlkey_filter=plan.cdx_urlkey_filter,
         cdx_limit=plan.cdx_limit,
         user_forced_all=plan.user_forced_all,
-        rationale=f"extended: timeout +{extra_seconds:.0f}s after zero-result pass",
+        rationale=t(lang, "arc_r_extended", t=f"{extra_seconds:.0f}"),
     )

@@ -1,6 +1,6 @@
 # ---- Scan outputs (analyst data — never commit) ----
 # CSV reports + targets-file inputs live at repo root by default; both can
-# carry confidential investigation data. Bundled data under kronieker/data/
+# carry confidential investigation data. Bundled data under vestige/data/
 # stays trackable because these patterns are anchored to the root only.
 /*.csv
 /*.txt
@@ -28,5 +28,4 @@ env/
 .idea/
 *.swp
 .DS_Store
-
-web
+Thumbs.db

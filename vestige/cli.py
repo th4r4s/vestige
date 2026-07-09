@@ -1,4 +1,4 @@
-"""Command-line entry point: ``kronikier example.com``."""
+"""Command-line entry point: ``vestige example.com``."""
 
 from __future__ import annotations
 
@@ -10,13 +10,13 @@ from pathlib import Path
 
 import requests
 
-from kronikier.calibration import (
+from vestige.calibration import (
     Calibration,
     ensure_calibration,
 )
-from kronikier.cdx import DEFAULT_USER_AGENT
-from kronikier.pipeline import scan_domain
-from kronikier.report import (
+from vestige.cdx import DEFAULT_USER_AGENT
+from vestige.pipeline import scan_domain
+from vestige.report import (
     _aggregate_rows,
     _default_csv_path,
     _render_json_report,
@@ -125,12 +125,58 @@ MODE_ALIASES: dict[str, tuple[float, bool]] = {
 
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(
-        prog="kronikier",
+        prog="vestige",
+        formatter_class=argparse.RawDescriptionHelpFormatter,
         description=(
-            "Mine emails and phone numbers from a domain's web.archive.org "
-            "history. Scans are driven by a wall-clock timeout — pass "
-            "--timeout to control how long the tool runs, or use the "
-            "named-mode aliases."
+            "Vestige — OSINT identifier finder.\n"
+            "\n"
+            "Pulls identifiers for a domain out of BOTH its current live site\n"
+            "and its Wayback Machine archive, then groups them for an analyst:\n"
+            "  emails · phone numbers · social profiles · crypto wallets · map locations\n"
+            "\n"
+            "Run with NO arguments for a guided wizard (language -> source ->\n"
+            "categories -> domain -> depth). Or drive the whole scan in ONE\n"
+            "command with the flags below — see EXAMPLES at the bottom."
+        ),
+        epilog=(
+            "categories (choose with --categories; default: all):\n"
+            "  email, phone, social, crypto, geo\n"
+            "\n"
+            "one-command sources (pick one):\n"
+            "  --current-site   the site as it exists now (BFS crawl; set --depth 0-10)\n"
+            "  --archive-scan   the Wayback Machine history\n"
+            "  --both           both, reported side by side\n"
+            "  --lang en|ru|tr  interface + report language (default: en)\n"
+            "\n"
+            "examples:\n"
+            "  vestige                                  interactive wizard (no flags)\n"
+            "  vestige example.com --current-site       one-shot live scan\n"
+            "  vestige example.com --current-site --depth 2 --lang tr --categories social,crypto\n"
+            "  vestige example.org --archive-scan --categories email,phone\n"
+            "  vestige example.net --both --json > out.json     both sources; JSON to stdout\n"
+            "  vestige example.com --current-site --csv report.csv --lang ru\n"
+            "  vestige --targets-file targets.txt       batch archive scan (legacy)\n"
+            "  vestige example.org --deep               legacy archive, longer budget\n"
+            "  vestige example.org --exhaustive         legacy archive, no time limit\n"
+            "  vestige --single-url https://example.com/contact   one URL across all snapshots\n"
+            "  vestige --calibrate                      re-run latency calibration\n"
+            "\n"
+            "output:\n"
+            "  - a grouped colour report on screen (per source, per category)\n"
+            "  - a CSV next to the current dir (or --csv PATH; --no-csv to skip)\n"
+            "  - JSON on stdout with --json (one-command mode)\n"
+            "  - an append-only chain-of-custody log at ~/.vestige/audit.jsonl (SHA-256)\n"
+            "\n"
+            "environment:\n"
+            "  VESTIGE_CACHE_DIR   override the snapshot-cache directory\n"
+            "  VESTIGE_AUDIT_LOG   override the audit-log path\n"
+            "  XDG_CACHE_HOME / XDG_STATE_HOME   base dirs for cache / audit log\n"
+            "\n"
+            "note: the one-command flags (--current-site/--archive-scan/--both) and the\n"
+            "legacy archive flags (--deep/--exhaustive/--targets-file/--single-url/--timeout)\n"
+            "are two separate modes — don't combine them.\n"
+            "\n"
+            "Only web.archive.org / archive.org and the target site are contacted."
         ),
     )
     p.add_argument(
@@ -258,7 +304,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--no-cache", action="store_true",
                    help="Disable the on-disk snapshot cache for this run "
                    "(every fetch goes to web.archive.org). Default: cache is "
-                   "ON at ~/.cache/kronikier/snapshots/.")
+                   "ON at ~/.cache/vestige/snapshots/.")
     p.add_argument("--clear-cache", action="store_true",
                    help="Delete every cached snapshot and exit. Use to free disk "
                    "space; does not run a scan.")
@@ -272,6 +318,33 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("-d", "--debug", action="store_true",
                    help="Enable DEBUG-level logging (probe / fetch / cache "
                    "internals). Independent of -v.")
+
+    # ----- One-shot grouped scan (the wizard's flow in a single command) -----
+    # When one of these source flags is given, Vestige runs the interactive
+    # wizard's exact scan/report in one go — no step-by-step prompts.
+    grouped = p.add_argument_group(
+        "one-shot scan (non-interactive wizard)",
+        "Run the current-site / archive / both scan with categories, depth and "
+        "language in a single command, e.g. "
+        "`vestige example.com --current-site --depth 2 --lang tr`.",
+    )
+    src = grouped.add_mutually_exclusive_group()
+    src.add_argument("--current-site", "--live", dest="grouped_source",
+                     action="store_const", const="current",
+                     help="Scan the current live site (crawls it now).")
+    src.add_argument("--archive-scan", "--wayback", dest="grouped_source",
+                     action="store_const", const="archive",
+                     help="Scan the Wayback archive (grouped output).")
+    src.add_argument("--both", dest="grouped_source",
+                     action="store_const", const="both",
+                     help="Scan both the live site and the archive.")
+    grouped.add_argument("--depth", type=int, default=None,
+                         help="Live-crawl depth 0-10 (with --current-site/--both; default 2).")
+    grouped.add_argument("--lang", choices=("en", "ru", "tr"), default="en",
+                         help="Output language (default en).")
+    grouped.add_argument("--categories", default=None,
+                         help="Comma-separated kinds to look for: "
+                         "email,phone,social,crypto,geo (default: all).")
     return p
 
 
@@ -305,7 +378,34 @@ def _run_calibrate_only() -> int:
     return 0
 
 
+def _force_utf8_io() -> None:
+    """Make stdout/stderr UTF-8 so the box-drawing report + Cyrillic/Turkish
+    output never raise ``UnicodeEncodeError`` on a Windows cp1252/cp866 stream
+    (e.g. ``vestige domain > report.txt`` or a piped run). Best-effort no-op on
+    streams that don't support ``reconfigure``.
+    """
+    for stream in (sys.stdout, sys.stderr):
+        try:
+            stream.reconfigure(encoding="utf-8", errors="replace")
+        except Exception:  # noqa: BLE001 — never let I/O setup break the CLI
+            pass
+
+
 def main(argv: list[str] | None = None) -> int:
+    # Both the flag-based report (box-drawing chars) and the wizard emit
+    # non-ASCII; force UTF-8 up front so neither crashes on a Windows console.
+    _force_utf8_io()
+    # No arguments at all → launch the interactive wizard (language → source →
+    # domain → depth). The flag-based interface below stays fully available for
+    # scripting; passing any flag/positional skips the wizard.
+    effective = sys.argv[1:] if argv is None else argv
+    if not effective:
+        from vestige.wizard import run_wizard
+        try:
+            return run_wizard()
+        except KeyboardInterrupt:
+            print("\nInterrupted.", file=sys.stderr)
+            return 130
     try:
         return _main_impl(argv)
     except KeyboardInterrupt:
@@ -329,8 +429,43 @@ def _main_impl(argv: list[str] | None = None) -> int:
     if args.calibrate:
         return _run_calibrate_only()
 
+    # One-shot grouped scan: --current-site / --archive-scan / --both run the
+    # wizard's flow non-interactively (categories/depth/lang from flags).
+    if getattr(args, "grouped_source", None):
+        from vestige.wizard import _CATEGORIES, run_headless
+        if not args.domain:
+            print("error: a positional <domain> is required with "
+                  "--current-site / --archive-scan / --both", file=sys.stderr)
+            return 2
+        # --targets-file / --single-url are separate input modes that the
+        # grouped one-shot path can't honour — error instead of silently
+        # ignoring them.
+        if args.targets_file or args.single_url:
+            print("error: --current-site / --archive-scan / --both take a single "
+                  "positional <domain> and can't be combined with --targets-file "
+                  "or --single-url", file=sys.stderr)
+            return 2
+        categories = None
+        if args.categories:
+            categories = {c.strip().lower() for c in args.categories.split(",") if c.strip()}
+            unknown = categories - set(_CATEGORIES)
+            if unknown or not categories:
+                print(f"error: unknown categories {sorted(unknown)}; choose from "
+                      f"{','.join(_CATEGORIES)}", file=sys.stderr)
+                return 2
+        return run_headless(
+            args.domain,
+            source=args.grouped_source,
+            depth=args.depth,
+            lang=args.lang,
+            categories=categories,
+            as_json=args.json,
+            csv_path_override=args.csv_path,
+            no_csv=args.no_csv,
+        )
+
     if args.clear_cache:
-        from kronikier.cache import SnapshotCache, default_cache_dir
+        from vestige.cache import SnapshotCache, default_cache_dir
         cache_dir = default_cache_dir()
         cache = SnapshotCache(cache_dir)
         removed = cache.clear()
@@ -410,7 +545,7 @@ def _main_impl(argv: list[str] | None = None) -> int:
 
     cache = None
     if not args.no_cache:
-        from kronikier.cache import SnapshotCache, default_cache_dir
+        from vestige.cache import SnapshotCache, default_cache_dir
         cache_dir = default_cache_dir()
         try:
             cache = SnapshotCache(cache_dir)

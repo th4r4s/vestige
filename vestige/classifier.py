@@ -40,6 +40,20 @@ _HIGH_VALUE_SLUGS = {
     "footer",
     "support",
     "help",
+    # Crypto / donation pages — where wallet addresses most often live, so both
+    # the archive CDX filter and the live best-first crawl reach them.
+    "donate",
+    "donation",
+    "donations",
+    "wallet",
+    "crypto",
+    "bitcoin",
+    "bagis",       # tr/az "bağış" (donate), ASCII form for the CDX urlkey filter
+    "bağış",
+    "ianə",        # az "donation"
+    "пожертвование",
+    "кошелёк",
+    "кошелек",
     # Russian (transliterated + cyrillic — we URL-decode before matching)
     "kontakt",
     "kontakty",
@@ -114,7 +128,7 @@ _WELL_KNOWN_PATHS_RESOURCE = "well_known_paths.txt"
 
 
 def _load_well_known_paths() -> tuple[str, ...]:
-    raw = (files("kronikier") / "data" / _WELL_KNOWN_PATHS_RESOURCE).read_text(
+    raw = (files("vestige") / "data" / _WELL_KNOWN_PATHS_RESOURCE).read_text(
         encoding="utf-8"
     )
     seen: set[str] = set()

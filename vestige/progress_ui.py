@@ -27,7 +27,13 @@ def _make_progress(console: Console, enabled: bool) -> Progress:
     return Progress(
         SpinnerColumn(style="cyan"),
         TextColumn("{task.description}"),
-        BarColumn(bar_width=30),
+        BarColumn(
+            bar_width=30,
+            style="grey37",
+            complete_style="cyan",
+            finished_style="green",
+            pulse_style="cyan",
+        ),
         MofNCompleteColumn(),
         TextColumn("•"),
         TimeElapsedColumn(),

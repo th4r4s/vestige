@@ -1,6 +1,6 @@
 """End-to-end pipeline: domain → ranked snapshots → fetched pages → contacts.
 
-The pipeline is driven by a :class:`~kronikier.planner.ScanPlan` which
+The pipeline is driven by a :class:`~vestige.planner.ScanPlan` which
 encodes the user's wall-clock timeout, the calibrated per-snapshot latency,
 and the resulting "how many snapshots can we fetch / should we filter by URL"
 decisions. Mode-name flags (``--default/--deep/--exhaustive/--auto``) are
@@ -21,20 +21,21 @@ from typing import TYPE_CHECKING, Iterable
 import requests
 
 if TYPE_CHECKING:
-    from kronikier.cache import SnapshotCache
+    from vestige.cache import SnapshotCache
 
-from kronikier.calibration import Calibration, DEFAULT_AVG_LATENCY_S
-from kronikier.cdx import (
+from vestige.calibration import Calibration, DEFAULT_AVG_LATENCY_S
+from vestige.cdx import (
     DEFAULT_USER_AGENT,
     Snapshot,
     closest_snapshot,
     query_domain,
 )
-from kronikier.classifier import WELL_KNOWN_PATHS, score_url
-from kronikier.extractors import Contact, extract_contacts
-from kronikier.fetcher import FetchedPage, fetch_snapshots
-from kronikier.planner import ScanPlan, broaden_plan, extend_plan, make_plan
-from kronikier.progress_ui import ProgressUI
+from vestige.classifier import WELL_KNOWN_PATHS, score_url
+from vestige.extractors import Contact, extract_all
+from vestige.fetcher import FetchedPage, fetch_snapshots
+from vestige.planner import ScanPlan, broaden_plan, extend_plan, make_plan
+from vestige.progress_ui import ProgressUI
+from vestige.translations import t
 
 log = logging.getLogger(__name__)
 
@@ -363,7 +364,11 @@ def _absorb_contacts(
     third-party widget emails are filtered earlier in :mod:`extractors`.
     """
     kept = 0
-    for contact in extract_contacts(page.content, default_regions=default_phone_regions):
+    for contact in extract_all(
+        page.content,
+        default_regions=default_phone_regions,
+        base_url=page.snapshot.original,
+    ):
         sightings.append(
             ContactSighting(
                 contact=contact,
@@ -508,6 +513,7 @@ def _scan(
     well_known_paths: tuple[str, ...] = WELL_KNOWN_PATHS,
     single_url: str | None = None,
     cache: "SnapshotCache | None" = None,
+    lang: str = "en",
 ) -> ScanResult:
     """Run one scan according to ``plan``.
 
@@ -546,7 +552,7 @@ def _scan(
     # total_probes`` once the CDX query result is in. We don't know cdx_top's
     # size yet, so use total_probes (or None) as a placeholder so the bar has
     # *some* total to render — heartbeat/countdown rely on the task existing.
-    bar_task = ui.add_task("Searching", total=total_probes or None)
+    bar_task = ui.add_task(t(lang, "arc_searching"), total=total_probes or None)
 
     # _set_postfix is the single place the live bar's counters & countdown
     # are refreshed. Defined up-front so the heartbeat (below) and the CDX
@@ -624,13 +630,13 @@ def _scan(
         cdx_target_label = domain
         descr_parts = []
         if plan.use_url_filter:
-            descr_parts.append("filtered")
+            descr_parts.append(t(lang, "arc_descr_filtered"))
         if plan.cdx_limit is not None:
-            descr_parts.append("capped")
+            descr_parts.append(t(lang, "arc_descr_capped"))
         if not descr_parts:
-            descr_parts.append("full")
+            descr_parts.append(t(lang, "arc_descr_full"))
         descr = "+".join(descr_parts)
-    ui.status(f"[*] Querying CDX index ({descr}) for {cdx_target_label}…")
+    ui.status(t(lang, "arc_querying", descr=descr, target=cdx_target_label))
 
     # Sub-deadline for the CDX phase. On marketplace-scale sites
     # (270 M+ captures) the server-side scan can eat the *entire* user
@@ -675,14 +681,10 @@ def _scan(
     if cdx_err is not None:
         errors.append(cdx_err)
         ui.status(f"        {cdx_err}")
-        ui.status("        Falling back to probing only.")
+        ui.status(t(lang, "arc_cdx_fallback"))
 
     if cdx_truncated:
-        ui.status(
-            f"        CDX scan hit sub-budget at {len(cdx_snaps):,} "
-            f"candidates — proceeding so fetcher gets its share of the "
-            f"timeout."
-        )
+        ui.status(t(lang, "arc_cdx_truncated", n=f"{len(cdx_snaps):,}"))
 
     if unlimited:
         cdx_snaps = _dedup_exact(cdx_snaps)
@@ -705,10 +707,7 @@ def _scan(
     cdx_top = cdx_ranked if unlimited else cdx_ranked[:capacity]
 
     if cdx_snaps:
-        ui.status(
-            f"        CDX returned {len(cdx_snaps):,} candidates, "
-            f"keeping {len(cdx_top):,} by relevance."
-        )
+        ui.status(t(lang, "arc_cdx_returned", n=f"{len(cdx_snaps):,}", m=f"{len(cdx_top):,}"))
 
     # Bump the bar's total to reflect *all* work: every CDX fetch the consumer
     # will do (= len(cdx_top)) plus every probe call the producer will make
@@ -737,21 +736,13 @@ def _scan(
         and (plan.estimated_total_snapshots or 0) > 0
     ):
         if not cdx_top:
-            ui.status(
-                f"[*] All {plan.estimated_total_snapshots} archived captures "
-                f"are non-HTML or non-200 — skipping well-known probe "
-                f"(would take ~{(len(well_known_paths) * 5 * 2) // 60} min "
-                f"and can't surface anything new)."
-            )
+            ui.status(t(lang, "arc_skip_nonhtml", n=plan.estimated_total_snapshots))
             probe_well_known = False
             ui.update(bar_task, total=None)
         elif not plan.use_url_filter:
             ui.status(
-                f"[*] Precise count: {plan.estimated_total_snapshots} captures, "
-                f"CDX returned {len(cdx_top)} HTML page"
-                f"{'s' if len(cdx_top) != 1 else ''} — skipping well-known "
-                f"probe (the broad scan already covered every HTML page; "
-                f"remaining captures are non-HTML / non-200 assets)."
+                t(lang, "arc_skip_covered",
+                  n=plan.estimated_total_snapshots, m=len(cdx_top))
             )
             probe_well_known = False
             ui.update(bar_task, total=None)
@@ -859,12 +850,15 @@ def _scan(
                     if not _safe_put(snap):
                         return
         finally:
-            # Best-effort SENTINEL — if the queue is full and stop_event is
-            # set, the consumer is already gone, so this is harmless to skip.
-            try:
-                snap_queue.put(SENTINEL, timeout=0.5)
-            except queue.Full:
-                pass
+            # Reliably deliver the end-of-stream SENTINEL: retry (polling
+            # stop_event) until the consumer accepts it, or give up only if the
+            # consumer has already exited (stop_event set). A single 0.5s
+            # best-effort put could be DROPPED while the fetch pool is
+            # momentarily saturated with slow Wayback responses, after which the
+            # consumer would block forever on the untimed snap_queue.get() and
+            # hang the whole scan. The consumer keeps draining as in-flight
+            # fetches finish, so a slot always opens for the SENTINEL.
+            _safe_put(SENTINEL)
 
     producer_thread = threading.Thread(target=_producer, name="probe-producer", daemon=True)
     producer_thread.start()
@@ -896,12 +890,25 @@ def _scan(
                 _set_postfix()
                 continue
             fetched_count += 1
-            _absorb_contacts(
-                page,
-                default_phone_regions=default_phone_regions,
-                sightings=sightings,
-                announce=announce,
-            )
+            # A single pathological page (e.g. a deeply-nested JSON-LD blob that
+            # blows the recursion limit in an extractor) must not abort the whole
+            # scan and discard everything already collected. Isolate per page.
+            try:
+                _absorb_contacts(
+                    page,
+                    default_phone_regions=default_phone_regions,
+                    sightings=sightings,
+                    announce=announce,
+                )
+            except Exception as e:  # noqa: BLE001 — one bad page must not kill the scan
+                log.debug(
+                    "extraction failed for %s @ %s: %s",
+                    page.snapshot.original, page.snapshot.timestamp, e,
+                )
+                errors.append(
+                    f"{page.snapshot.original} @ {page.snapshot.timestamp}: "
+                    f"extraction error: {e}"
+                )
             ui.advance(bar_task)
             _set_postfix()
     except KeyboardInterrupt:
@@ -997,6 +1004,7 @@ def scan_domain(
     # UI
     progress: bool = False,
     verbose: bool = False,
+    lang: str = "en",
 ) -> ScanResult:
     """Scan ``domain`` for historical contacts under a wall-clock timeout.
 
@@ -1053,6 +1061,7 @@ def scan_domain(
             avg_latency_s=avg_latency,
             session=sess,
             ui=ui,
+            lang=lang,
         )
 
         # In single-URL mode the planner's status line is host-wide info
@@ -1072,9 +1081,7 @@ def scan_domain(
         # ``no_captures`` flag is about the whole host, not the URL we're
         # actually asking for.
         if plan.no_captures and single_url is None:
-            ui.status(
-                f"[*] No snapshots available in the Internet Archive for {domain}."
-            )
+            ui.status("[*] " + t(lang, "arc_r_nocaptures") + f" ({domain}).")
             return ScanResult(
                 domain=domain,
                 snapshots_considered=0,
@@ -1120,6 +1127,7 @@ def scan_domain(
             single_url=single_url,
             well_known_paths=tuple(merged_paths),
             cache=cache,
+            lang=lang,
         )
 
         result = _scan(plan, **common)
@@ -1138,23 +1146,18 @@ def scan_domain(
             and not result.interrupted  # don't escalate after Ctrl+C
         ):
             if plan.use_url_filter:
-                ui.status(
-                    f"[*] No contacts in first pass — broadening URL filter "
-                    f"for {domain}…"
-                )
+                ui.status(t(lang, "arc_escalate_broaden", domain=domain))
                 next_plan = broaden_plan(
                     plan,
                     new_deadline=time.monotonic() + timeout_seconds
                     if timeout_seconds > 0 else math.inf,
+                    lang=lang,
                 )
                 result = _scan(next_plan, **common)
                 result.resolved_mode = _back_compat_mode_name(next_plan, mode)
             elif timeout_seconds > 0 and result.timeout_exhausted:
-                ui.status(
-                    f"[*] No contacts in first pass — extending timeout to "
-                    f"{2 * timeout_seconds:.0f}s for {domain}…"
-                )
-                next_plan = extend_plan(plan, extra_seconds=timeout_seconds)
+                ui.status(t(lang, "arc_escalate_extend", domain=domain, t=f"{2 * timeout_seconds:.0f}"))
+                next_plan = extend_plan(plan, extra_seconds=timeout_seconds, lang=lang)
                 result = _scan(next_plan, **common)
                 result.resolved_mode = _back_compat_mode_name(next_plan, mode)
 

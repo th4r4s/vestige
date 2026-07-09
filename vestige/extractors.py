@@ -23,14 +23,47 @@ from phonenumbers import Leniency
 # Public data model
 # ---------------------------------------------------------------------------
 
+# ``Contact`` now lives in :mod:`vestige.entities` so the new identifier
+# extractors (social / crypto / team) can import it without a circular
+# dependency on this module. Re-exported here for backward compatibility:
+# ``from vestige.extractors import Contact`` still works everywhere.
+from vestige.entities import Contact  # noqa: E402,F401
+from vestige.extractors_social import extract_social  # noqa: E402
+from vestige.extractors_crypto import extract_crypto  # noqa: E402
+from vestige.extractors_geo import extract_addresses, extract_geo  # noqa: E402
+from vestige.hydration import inline_state_text  # noqa: E402
 
-@dataclass(frozen=True)
-class Contact:
-    """A single contact datum extracted from a page."""
 
-    kind: str  # "email" or "phone"
-    value: str  # canonical form (lowercased email / E.164 phone)
-    raw: str  # the substring that triggered the match
+#: WhatsApp / click-to-chat links whose path IS an E.164 phone number.
+_WHATSAPP_PHONE_RE = re.compile(
+    r"(?:wa\.me/|api\.whatsapp\.com/send\?phone=|whatsapp://send\?phone=)\+?(\d{7,15})",
+    re.IGNORECASE,
+)
+
+
+def _whatsapp_phones(text: str) -> list["Contact"]:
+    """Emit a phone Contact for every wa.me/click-to-chat number in ``text``.
+
+    A WhatsApp deep link carries a real phone number that the plain phone
+    regexes miss (it's inside a URL path). Surfacing it as a ``phone`` — not just
+    a ``social`` handle — auto-links the number to its messaging presence during
+    aggregation. Validated with libphonenumber to stay clean.
+    """
+    out: list[Contact] = []
+    seen: set[str] = set()
+    for match in _WHATSAPP_PHONE_RE.finditer(text):
+        try:
+            num = phonenumbers.parse("+" + match.group(1), None)
+        except phonenumbers.NumberParseException:
+            continue
+        if not phonenumbers.is_valid_number(num):
+            continue
+        e164 = phonenumbers.format_number(num, phonenumbers.PhoneNumberFormat.E164)
+        if e164 in seen or _is_placeholder_number(e164):
+            continue
+        seen.add(e164)
+        out.append(Contact(kind="phone", value=e164, raw=match.group(0), label="whatsapp"))
+    return out
 
 
 # ---------------------------------------------------------------------------
@@ -179,15 +212,20 @@ _PHONE_BARE_CANDIDATE_RE = re.compile(r"(?<!\d)\d{2,4}\s+\d{6,}(?!\d)")
 # separator (``:``, ``№``, ``-``, …), then a digit run of ≥6.  The label
 # whitelist is intentionally broad — false positives here cost very little
 # (text becomes spaces) and the alternative is leaking IDs as phones.
+#: All separator runs below are BOUNDED (``{0,N}``) rather than ``*``/``+``.
+#: Real reg-number separators are short; unbounded, overlapping ``[.\s]*`` /
+#: ``[\s.:№#\-]*`` runs before a ``\d{6,}`` that may never arrive caused
+#: catastrophic (≈cubic) backtracking on dotted-leader lines (``Reg........``).
+#: Bounding each run makes the match effectively linear.
 _REG_NUM_RE = re.compile(
     r"""
     \b(?:
         UEN | ACRA                                            # Singapore
-      | (?:Co(?:mpany)?[.\s]*)? Reg(?:istration)?
-            [.\s]* (?:No|Number)?                             # Reg./Co. Reg./Reg. No./...
-      | Co(?:mpany)? [.\s]+ (?:No|Number)                     # "Company Number" / "Co. No."
+      | (?:Co(?:mpany)?[.\s]{0,8})? Reg(?:istration)?
+            [.\s]{0,8} (?:No|Number)?                         # Reg./Co. Reg./Reg. No./...
+      | Co(?:mpany)? [.\s]{1,8} (?:No|Number)                 # "Company Number" / "Co. No."
       | HR[BA] | Handelsregister                              # Germany
-      | VAT (?:[.\s]* (?:No|Number|Id))?                      # VAT (No|Number|Id)
+      | VAT (?:[.\s]{0,8} (?:No|Number|Id))?                  # VAT (No|Number|Id)
       | USt [\s.\-]? Id (?:Nr|N)?                             # German VAT
       | INN | ИНН | ОГРН | КПП | ОКПО | БИК                   # Russia
       | Tax\s*ID                                              # generic tax
@@ -202,9 +240,8 @@ _REG_NUM_RE = re.compile(
       | KvK                                                   # Netherlands
       | СНИЛС                                                 # Russia personal
     )
-    [\s.:№#\-]*
-    (?:[A-Z]{2,3})?           # optional 2-3 letter country prefix (DE259...)
-    [\s.:№#\-]*
+    [\s.:№#\-]{0,12}
+    (?:[A-Z]{2,3}[\s.:№#\-]{0,4})?   # optional 2-3 letter country prefix (DE259…)
     \d{6,}
     [A-Z]?                    # optional trailing letter (Singapore UEN ``…-D``, …)
     \b
@@ -450,6 +487,94 @@ def _looks_like_date(raw: str) -> bool:
     return bool(_DATE_LIKE_RE.match(raw))
 
 
+#: libphonenumber number-types that, for a *bare* (non-``+``) match, are almost
+#: always a false positive on scrape targets — never a real listed contact.
+_JUNK_PHONE_TYPES = frozenset(
+    {
+        phonenumbers.PhoneNumberType.UAN,       # 7-digit "310-1093" Dell part codes parse as this
+        phonenumbers.PhoneNumberType.VOICEMAIL,
+        phonenumbers.PhoneNumberType.PAGER,
+    }
+)
+
+#: Minimum national-significant-number length for a bare match to be believable.
+#: E-commerce/spec pages are full of ``310-1093`` part numbers and ``208-142``
+#: model codes that libphonenumber marks "valid" for some region. The floor is
+#: 7 (not 8) so it still drops 6-digit model codes yet keeps genuine 7-digit
+#: national numbers (Iceland, Faroe Islands, …); the ``+1`` part-number flood is
+#: killed by the UAN and NANP-must-be-10 rules below, independent of this floor.
+_MIN_NSN_DIGITS = 7
+
+
+def _is_placeholder_number(e164: str) -> bool:
+    """True for a number that is one repeated digit (``+994 50 000 00 00``).
+
+    A run of ≥6 identical digits is an unmistakable dummy; real contact numbers
+    never look like that. (Ascending ``123 45 67``-style dummies are handled by
+    the form-placeholder check instead — matching them by digit shape alone
+    would also reject legitimate numbers that happen to contain a short run.)
+    """
+    digits = re.sub(r"\D", "", e164)
+    same = 1
+    for i in range(1, len(digits)):
+        same = same + 1 if digits[i] == digits[i - 1] else 1
+        if same >= 6:
+            return True
+    return False
+
+
+def _placeholder_numbers(content: str, regions: Iterable[str]) -> set[str]:
+    """E.164 numbers that appear as a form field's ``placeholder`` / ``value``.
+
+    A phone number sitting in ``<input type="tel" placeholder="+994 50 123 45 67">``
+    is the template's example, not a real contact — and sites frequently leave a
+    matching ``tel:`` link with the same dummy unreplaced. Collecting the
+    placeholder numbers lets us drop that dummy while keeping the page's genuine
+    numbers, with no digit-shape guessing.
+    """
+    dummies: set[str] = set()
+    try:
+        soup = BeautifulSoup(content, "html.parser")
+    except Exception:  # noqa: BLE001 — malformed markup must never break extraction
+        return dummies
+    regions = tuple(regions)
+    for tag in soup.find_all(["input", "textarea"]):
+        for attr in ("placeholder", "value"):
+            val = tag.get(attr) or ""
+            if not val or not any(ch.isdigit() for ch in val):
+                continue
+            matchers = [phonenumbers.PhoneNumberMatcher(val, None, leniency=Leniency.POSSIBLE)]
+            matchers += [phonenumbers.PhoneNumberMatcher(val, r) for r in regions]
+            for matcher in matchers:
+                for m in matcher:
+                    dummies.add(
+                        phonenumbers.format_number(m.number, phonenumbers.PhoneNumberFormat.E164)
+                    )
+    return dummies
+
+
+def _is_junk_phone(num: phonenumbers.PhoneNumber) -> bool:
+    """True if a *bare*-matched number is really a part number / SKU / spec /
+    placeholder.
+
+    Filters: a national-number-length floor (kills 6-7 digit model/part codes),
+    a number-type reject (kills the ``310-XXXX``-as-UAN class), the NANP
+    full-10-digit rule, and the example/placeholder-digit-run check.
+    """
+    nsn = str(num.national_number)
+    if len(nsn) < _MIN_NSN_DIGITS:
+        return True
+    if phonenumbers.number_type(num) in _JUNK_PHONE_TYPES:
+        return True
+    if _is_placeholder_number(
+        phonenumbers.format_number(num, phonenumbers.PhoneNumberFormat.E164)
+    ):
+        return True
+    if num.country_code == 1 and len(nsn) != 10:
+        return True
+    return False
+
+
 def extract_phones(
     content: str,
     default_regions: Iterable[str] = ("RU", "US", "GB", "DE", "FR"),
@@ -476,6 +601,9 @@ def extract_phones(
     """
     text = _normalize_html(content)
     seen: set[str] = set()
+    # Numbers that are merely a form's example placeholder — drop them even if
+    # the same dummy also appears in a real-looking ``tel:`` link.
+    dummies = _placeholder_numbers(content, default_regions)
 
     # Pass 1: numbers in *explicit* international format.
     #
@@ -502,6 +630,11 @@ def extract_phones(
         )
         if canonical in seen:
             continue
+        # Drop a template dummy even when it also appears in a real-looking
+        # ``tel:`` link (ihelp.az ships tel:+994501234567 == its form
+        # placeholder), and drop repeated-digit placeholders.
+        if canonical in dummies or _is_placeholder_number(canonical):
+            continue
         seen.add(canonical)
         yield Contact(kind="phone", value=canonical, raw=match.raw_string)
 
@@ -527,9 +660,14 @@ def extract_phones(
             span_end = span_start + len(match.raw_string)
             if _overlaps_existing(span_start, span_end):
                 continue
+            if _is_junk_phone(match.number):
+                continue
             canonical = phonenumbers.format_number(
                 match.number, phonenumbers.PhoneNumberFormat.E164
             )
+            if canonical in dummies:
+                emitted_spans.append((span_start, span_end))
+                continue
             if canonical in seen:
                 emitted_spans.append((span_start, span_end))
                 continue
@@ -558,11 +696,13 @@ def extract_phones(
                 continue
             if not phonenumbers.is_possible_number(num):
                 continue
+            if _is_junk_phone(num):
+                continue
             canonical = phonenumbers.format_number(
                 num, phonenumbers.PhoneNumberFormat.E164
             )
             emitted_spans.append((span_start, span_end))
-            if canonical in seen:
+            if canonical in seen or canonical in dummies:
                 break
             seen.add(canonical)
             yield Contact(kind="phone", value=canonical, raw=candidate)
@@ -578,5 +718,57 @@ def extract_contacts(
     content: str,
     default_regions: Iterable[str] = ("RU", "US", "GB", "DE", "FR"),
 ) -> list[Contact]:
-    """Extract emails + phones from a single HTML/text blob."""
+    """Extract emails + phones from a single HTML/text blob.
+
+    Kept for backward compatibility: it returns only the two original kinds.
+    New callers that want social handles, crypto wallets and team members too
+    should use :func:`extract_all`.
+    """
     return [*extract_emails(content), *extract_phones(content, default_regions)]
+
+
+#: Every identifier kind :func:`extract_all` knows how to surface.
+ALL_KINDS = ("email", "phone", "social", "crypto", "geo")
+
+
+def extract_all(
+    content: str,
+    default_regions: Iterable[str] = ("RU", "US", "GB", "DE", "FR"),
+    *,
+    base_url: str | None = None,
+    kinds: Iterable[str] = ALL_KINDS,
+) -> list[Contact]:
+    """Extract every identifier kind from a single HTML/text blob.
+
+    This is the identifier-engine entrypoint: on top of the original email +
+    phone extractors it also runs the social-handle and crypto-wallet
+    extractors. ``kinds`` selects which categories to run (default: all of
+    them); ``base_url`` lets the social extractor resolve relative
+    ``href`` links (pass the page's original URL when available).
+    """
+    wanted = set(kinds)
+    # SPA recovery: fold any client-side hydration payload (Next.js / Nuxt /
+    # Redux / Apollo state) into the text the extractors see, so JS-injected
+    # emails / phones / links surface without a headless browser.
+    hydra = inline_state_text(content)
+    scan = f"{content}\n{hydra}" if hydra else content
+    out: list[Contact] = []
+    if "email" in wanted:
+        out.extend(extract_emails(scan))
+    if "phone" in wanted:
+        out.extend(extract_phones(scan, default_regions))
+        # Reclaim phone numbers hidden inside wa.me/click-to-chat links.
+        seen_phones = {c.value for c in out if c.kind == "phone"}
+        for contact in _whatsapp_phones(scan):
+            if contact.value not in seen_phones:
+                seen_phones.add(contact.value)
+                out.append(contact)
+    if "social" in wanted:
+        out.extend(extract_social(scan, base_url=base_url))
+    if "crypto" in wanted:
+        out.extend(extract_crypto(scan))
+    if "geo" in wanted:
+        out.extend(extract_geo(scan, base_url=base_url))
+        # Text addresses ("Ünvan: …") for contact pages that have no coordinates.
+        out.extend(extract_addresses(scan))
+    return out

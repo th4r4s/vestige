@@ -3,13 +3,13 @@ requires = ["setuptools>=68", "wheel"]
 build-backend = "setuptools.build_meta"
 
 [project]
-name = "kronikier"
+name = "vestige"
 version = "0.1.0"
-description = "OSINT tool: pull historical email/phone contacts for a domain from web.archive.org snapshots"
+description = "Vestige: OSINT identifier finder for emails, phones, social profiles and crypto wallets from a domain's live site and its Wayback Machine archive."
 readme = "README.md"
 requires-python = ">=3.10"
 license = { text = "MIT" }
-authors = [{ name = "Soxoj" }]
+authors = [{ name = "Vestige" }]
 dependencies = [
     "requests>=2.31",
     "beautifulsoup4>=4.12",
@@ -17,26 +17,12 @@ dependencies = [
     "rich>=13.7",
 ]
 
-[project.optional-dependencies]
-dev = [
-    "pytest>=8",
-    "pytest-cov>=4",
-    "responses>=0.25",
-]
-
 [project.scripts]
-kronikier = "kronikier.cli:main"
+vestige = "vestige.cli:main"
 
 [tool.setuptools.packages.find]
 where = ["."]
-include = ["kronikier*"]
+include = ["vestige*"]
 
 [tool.setuptools.package-data]
-kronikier = ["data/*.txt"]
-
-[tool.pytest.ini_options]
-testpaths = ["tests"]
-markers = [
-    "e2e: end-to-end tests that hit the live web.archive.org API (slow, requires network)",
-]
-addopts = "-ra --strict-markers"
+vestige = ["data/*.txt"]
